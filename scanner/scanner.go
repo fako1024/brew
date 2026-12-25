@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"math"
 	"time"
 
@@ -13,8 +14,6 @@ import (
 )
 
 const (
-	defaultDataChanDepth = 256
-
 	minBrewTime = 10 * time.Second
 	maxBrewTime = 60 * time.Second
 
@@ -40,26 +39,26 @@ const (
 type Scanner struct {
 	scale    scale.Scale // The scale to use for measurement
 	influxDB db.DB       // The database endpoint for data submission
+	logger   scale.Logger
 
-	dataChan    chan scale.DataPoint // The data channel to receive measurements on
-	dataBuf     *buffer.DataBuffer   // The ring buffer to keep the last n measurements
-	currentBrew *brew.Brew           // The currently ongoing brew process
+	dataChan       chan scale.DataPoint // The data channel to receive measurements on
+	dataBuf        *buffer.DataBuffer   // The ring buffer to keep the last n measurements
+	currentBrew    *brew.Brew           // The currently ongoing brew process
+	scanCompleteFn func(b *brew.Brew, batLevel float64) error
 
 	expectedSingleShotWeight float64
 	expectedDoubleShotWeight float64
 	singleShotBeansWeight    float64
 	doubleShotBeansWeight    float64
 	grindSetting             float64
-
-	logger scale.Logger
 }
 
 // New initializes a new brew scanner instance
 func New(s scale.Scale, influxDB *influx.DB, options ...func(*Scanner)) *Scanner {
 	scanner := &Scanner{
 		scale:    s,
-		dataBuf:  buffer.NewDataBuffer(1024),
-		dataChan: make(chan scale.DataPoint, defaultDataChanDepth),
+		dataBuf:  buffer.NewDataBuffer(5),
+		dataChan: make(chan scale.DataPoint),
 
 		expectedSingleShotWeight: defaultExpectedSingleShotWeight,
 		expectedDoubleShotWeight: defaultExpectedDoubleShotWeight,
@@ -84,111 +83,75 @@ func New(s scale.Scale, influxDB *influx.DB, options ...func(*Scanner)) *Scanner
 
 // Run starts to continuously scan for data and process it (blocking method)
 func (s *Scanner) Run() error {
+	return s.RunContext(context.Background())
+}
 
-	// Set the data channel
+// RunContext owns state and data delivery until cancellation. The scale owner
+// must close the scale to interrupt outstanding writes and blocked deliveries.
+func (s *Scanner) RunContext(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// btscale delivers in order, but its state channel sends are best-effort.
+	// Rendezvous on both paths so a disconnect cannot overtake queued samples.
+	states := make(chan scale.ConnectionStatus)
+
+	s.scale.SetStateChangeHandler(func(st scale.ConnectionStatus) {
+		select {
+		case states <- st:
+		case <-ctx.Done():
+		}
+	})
 	s.scale.SetDataChannel(s.dataChan)
 
-	var currentlyTrackingBrew bool
+	// One worker keeps feedback flowing during Buzz and drains completed shots
+	// before returning. Only the scanner loop mutates the rolling history.
+	type result struct {
+		shot    *brew.Brew
+		battery float64
+	}
 
-	// Loop over channel and process each arriving data point
-	for dataPoint := range s.dataChan {
+	finished := make(chan result)
+	done := make(chan struct{})
 
-		s.logger.Debugf("tracking data point %#v (Scale Battery Level: %.2f (raw %d)", dataPoint, s.scale.BatteryLevel(), s.scale.BatteryLevelRaw())
+	go func() {
+		defer close(done)
 
-		s.dataBuf.Append(dataPoint)
-		last5 := s.dataBuf.LastN(5)
+		for r := range finished {
+			s.complete(r.shot, r.battery)
+		}
+	}()
 
-		if !currentlyTrackingBrew {
-			if lastNIncreasing(last5, 4) {
-				s.currentBrew = &brew.Brew{
-					ID:         uuid.New().String(),
-					Start:      last5[0].(scale.DataPoint).TimeStamp,
-					DataPoints: scale.DataPoints{last5[0].(scale.DataPoint), last5[1].(scale.DataPoint), last5[2].(scale.DataPoint), last5[3].(scale.DataPoint), last5[4].(scale.DataPoint)},
-				}
-				s.logger.Infof("starting tracking brew: %v", last5[0])
-				currentlyTrackingBrew = true
+	defer func() {
+		close(finished)
+		<-done
+	}()
+
+	previous := scale.State(-1)
+
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case st := <-states:
+			if st.State == previous {
+				continue
 			}
-		} else {
-			s.currentBrew.DataPoints = append(s.currentBrew.DataPoints, last5[4].(scale.DataPoint))
-			if lastNStatic(last5, 4, 0.05) {
-				s.currentBrew.End = last5[4].(scale.DataPoint).TimeStamp
 
-				if elapsed := s.currentBrew.End.Sub(s.currentBrew.Start); elapsed < minBrewTime {
-					s.logger.Warnf("brew time too short (%v), ignoring data points", elapsed)
-					currentlyTrackingBrew = false
-					continue
-				} else if elapsed > maxBrewTime {
-					s.logger.Warnf("brew time too long (%v), ignoring data points", elapsed)
-					currentlyTrackingBrew = false
-					continue
-				}
+			previous = st.State
+			s.logger.Infof("scale state change: %v", st)
 
-				if math.Abs(s.expectedSingleShotWeight-last5[4].Value()) < math.Abs(s.expectedDoubleShotWeight-last5[4].Value()) {
-					s.currentBrew.ShotType = brew.SingleShot
-					s.scale.Buzz(1)
-				} else {
-					s.currentBrew.ShotType = brew.DoubleShot
-					s.scale.Buzz(2)
-				}
+			if st.State == scale.StateDisconnected {
+				s.dataBuf = buffer.NewDataBuffer(5)
+				s.currentBrew = nil
+			}
+		case p, ok := <-s.dataChan:
+			if !ok {
+				return nil
+			}
 
-				// If brew was successfully tracked, store data into InfluxDB
-				s.logger.Infof("finished tracking brew: %#v", s.currentBrew)
-				if s.influxDB != nil {
-
-					// Generate tags
-					tags := map[string]string{
-						"id":        s.currentBrew.ID,
-						"shot_type": s.currentBrew.ShotType.String(),
-					}
-
-					// Generate data points from brew data
-					var dataPoints db.DataPoints
-					for _, v := range s.currentBrew.DataPoints {
-						dataPoints = append(dataPoints, db.DataPoint{
-							TimeStamp: v.TimeStamp,
-							Tags:      tags,
-							Data: map[string]interface{}{
-								"unit":   v.Unit,
-								"weight": v.Weight,
-							},
-						})
-					}
-
-					// Define the weight of the beans / grounds used for the
-					// single  or double shot, respectively
-					beansWeight := s.doubleShotBeansWeight
-					if s.currentBrew.ShotType == brew.SingleShot {
-						beansWeight = s.singleShotBeansWeight
-					}
-
-					// Emit the summary to the influxDB
-					if s.influxDB != nil {
-						if err := s.influxDB.EmitDataPoints("brews", "summary", db.DataPoints{
-							{
-								TimeStamp: s.currentBrew.Start,
-								Tags:      tags,
-								Data: map[string]interface{}{
-									"start":         s.currentBrew.Start.Unix() * 1000,
-									"end":           s.currentBrew.End.Unix() * 1000,
-									"end_weight":    s.currentBrew.DataPoints[len(s.currentBrew.DataPoints)-1].Weight,
-									"unit":          s.currentBrew.DataPoints[len(s.currentBrew.DataPoints)-1].Unit,
-									"battery_level": s.scale.BatteryLevel(),
-									"beans_weight":  beansWeight,
-									"grind_setting": s.grindSetting,
-								},
-							},
-						}); err != nil {
-							s.logger.Errorf("failed to emit brew summary to influxDB: %s", err)
-						}
-
-						// Emit the data points to the influxDB
-						if err := s.influxDB.EmitDataPoints("brews", "brew", dataPoints); err != nil {
-							s.logger.Errorf("failed to emit brew data points to influxDB: %s", err)
-						}
-					}
-				}
-
-				currentlyTrackingBrew = false
+			if shot := s.track(p); shot != nil {
+				finished <- result{shot, s.scale.BatteryLevel()}
 			}
 		}
 	}
@@ -196,19 +159,115 @@ func (s *Scanner) Run() error {
 	return nil
 }
 
+func (s *Scanner) track(p scale.DataPoint) *brew.Brew {
+	s.dataBuf.Append(p)
+
+	last5 := s.dataBuf.LastN(5)
+	if s.currentBrew == nil {
+		if lastNIncreasing(last5, 4) {
+			s.currentBrew = &brew.Brew{
+				ID:         uuid.NewString(),
+				Start:      last5[0].(scale.DataPoint).TimeStamp,
+				DataPoints: scale.DataPoints{last5[0].(scale.DataPoint), last5[1].(scale.DataPoint), last5[2].(scale.DataPoint), last5[3].(scale.DataPoint), p},
+			}
+			s.logger.Infof("starting tracking brew: %v", last5[0])
+		}
+
+		return nil
+	}
+
+	shot := s.currentBrew
+	shot.DataPoints = append(shot.DataPoints, p)
+
+	if !lastNStatic(last5, 4, 0.05) {
+		return nil
+	}
+
+	s.currentBrew = nil
+	shot.End = p.TimeStamp
+
+	elapsed := shot.End.Sub(shot.Start)
+	if elapsed < minBrewTime || elapsed > maxBrewTime {
+		s.logger.Warnf("brew time outside allowed range (%v), ignoring data points", elapsed)
+
+		return nil
+	}
+
+	if math.Abs(s.expectedSingleShotWeight-p.Weight) < math.Abs(s.expectedDoubleShotWeight-p.Weight) {
+		shot.ShotType = brew.SingleShot
+	} else {
+		shot.ShotType = brew.DoubleShot
+	}
+
+	return shot
+}
+
+func (s *Scanner) complete(shot *brew.Brew, battery float64) {
+	beeps, beansWeight := 2, s.doubleShotBeansWeight
+	if shot.ShotType == brew.SingleShot {
+		beeps, beansWeight = 1, s.singleShotBeansWeight
+	}
+
+	if err := s.scale.Buzz(beeps); err != nil {
+		s.logger.Warnf("failed to buzz for brew %s: %v", shot.ID, err)
+	}
+
+	s.logger.Infof("finished tracking %s brew: %s", shot.ShotType, shot.ID)
+
+	if s.influxDB == nil {
+		return
+	}
+
+	tags := map[string]string{"id": shot.ID, "shot_type": shot.ShotType.String()}
+	points := make(db.DataPoints, 0, len(shot.DataPoints))
+
+	for _, v := range shot.DataPoints {
+		points = append(points, db.DataPoint{
+			TimeStamp: v.TimeStamp, Tags: tags,
+			Data: map[string]interface{}{"unit": v.Unit, "weight": v.Weight},
+		})
+	}
+
+	last := shot.DataPoints[len(shot.DataPoints)-1]
+
+	summary := db.DataPoints{{
+		TimeStamp: shot.Start, Tags: tags,
+		Data: map[string]interface{}{
+			"start":         shot.Start.Unix() * 1000,
+			"end":           shot.End.Unix() * 1000,
+			"end_weight":    last.Weight,
+			"unit":          last.Unit,
+			"battery_level": battery,
+			"beans_weight":  beansWeight,
+			"grind_setting": s.grindSetting,
+		},
+	}}
+	if err := s.influxDB.EmitDataPoints("brews", "summary", summary); err != nil {
+		s.logger.Errorf("failed to emit brew summary to influxDB: %s", err)
+	}
+
+	if err := s.influxDB.EmitDataPoints("brews", "brew", points); err != nil {
+		s.logger.Errorf("failed to emit brew data points to influxDB: %s", err)
+	}
+
+	if s.scanCompleteFn != nil {
+		if err := s.scanCompleteFn(shot, battery); err != nil {
+			s.logger.Errorf("failed to execute scan completion callback function: %s", err)
+		}
+	}
+}
+
 func lastNIncreasing(data buffer.DataPoints, n int) bool {
 	return lastNIncreasingBy(data, n, 0.0)
 }
 
 func lastNIncreasingBy(data buffer.DataPoints, n int, change float64) bool {
-
 	// Validate data buffer length is sufficient
 	if len(data) < n {
 		return false
 	}
 
 	for i := 0; i < n; i++ {
-
 		// Check if data point is valid
 		if data[i] == nil || data[i+1] == nil {
 			return false
@@ -224,14 +283,12 @@ func lastNIncreasingBy(data buffer.DataPoints, n int, change float64) bool {
 }
 
 func lastNStatic(data buffer.DataPoints, n int, maxChange float64) bool {
-
 	// Validate data buffer length is sufficient
 	if len(data) < n {
 		return false
 	}
 
 	for i := 0; i < n; i++ {
-
 		// Check if data point is valid
 		if data[i] == nil || data[i+1] == nil {
 			return false

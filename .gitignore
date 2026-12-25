@@ -1,4 +1,5 @@
 cmd/brew/brew
+cmd/brewmeater/brewmeater
 cmd/fixer/fixer
 cmd/import/import
 cmd/export/export

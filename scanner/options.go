@@ -1,6 +1,9 @@
 package scanner
 
-import "github.com/fako1024/btscale/pkg/scale"
+import (
+	"github.com/fako1024/brew"
+	"github.com/fako1024/btscale/pkg/scale"
+)
 
 // WithExpectedSingleBrewShotWeight sets a custom expected single shot weight
 func WithExpectedSingleBrewShotWeight(weight float64) func(*Scanner) {
@@ -45,5 +48,12 @@ func WithGrindSetting(setting float64) func(*Scanner) {
 func WithLogger(logger scale.Logger) func(*Scanner) {
 	return func(f *Scanner) {
 		f.logger = logger
+	}
+}
+
+// WithScanCompleteFn sets a callback function to trigger once a scan has been completed
+func WithScanCompleteFn(fn func(b *brew.Brew, batLevel float64) error) func(*Scanner) {
+	return func(f *Scanner) {
+		f.scanCompleteFn = fn
 	}
 }
